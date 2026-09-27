@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "prix moyen wikimasters",
+  "version": "1.6.3",
+  "description": "affichage prix moyen + tri par prix moyen",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.wiki-masters.com/*",
+        "https://wiki-masters.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ]
+}
