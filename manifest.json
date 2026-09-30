@@ -1,15 +1,20 @@
 {
   "manifest_version": 3,
   "name": "prix moyen wikimasters",
-  "version": "1.6.3",
+  "version": "1.10.2",
   "description": "affichage prix moyen + tri par prix moyen",
+  "host_permissions": [
+    "https://www.wiki-masters.com/*",
+    "https://wiki-masters.com/*",
+    "https://cyrxjeppjqsxxjayfrur.supabase.co/*"
+  ],
   "content_scripts": [
     {
       "matches": [
         "https://www.wiki-masters.com/*",
         "https://wiki-masters.com/*"
       ],
-      "js": ["content.js"],
+      "js": ["shared.js", "prices.js", "marketplace.js", "wiki-search.js"],
       "run_at": "document_start",
       "world": "MAIN"
     }
