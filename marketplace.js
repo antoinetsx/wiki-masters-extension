@@ -7,7 +7,6 @@
   const money = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 0 });
   const AUCTION_PAGE = /^\/marketplace\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i;
   const AUCTION_API = /^\/api\/marketplace\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
-  const EVEN_RATIO = 0.05;
   const settled = new Map();
   const inflight = new Set();
   let observed = null;
@@ -26,6 +25,19 @@
     return Number.isFinite(number) && number > 0 ? number : null;
   }
 
+  // Hypothèse : aucun compteur d'offres (bids, bid_count) dans les objets lus.
+  // Une offre existe si current_bid > 0 et que base_amount est vide ou différent.
+  // current_bid vide ou 0 → entrée = base_amount. final_price n'est jamais l'entrée.
+  // Aucun next_bid / min_next_bid / minimum_bid dans le repo : on calcule ceil(× 1,10).
+  function entryPrice(auction) {
+    if (!auction || typeof auction !== "object") return null;
+    const current = amount(auction.current_bid);
+    const base = amount(auction.base_amount);
+    if (current == null) return base;
+    if (base != null && current === base) return base;
+    return Math.ceil((current * 11) / 10);
+  }
+
   function auctionFromObject(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
     const card = value.card;
@@ -37,6 +49,7 @@
       id: String(id),
       rarity: String(card?.rarity || value.snapshot_rarity || "").replace(/\s+/g, " ").trim(),
       price,
+      entry: entryPrice(value),
     };
   }
 
@@ -160,7 +173,7 @@
   }
 
   function diffTone(delta, average) {
-    const band = Math.max(1, Math.round(Math.abs(average) * EVEN_RATIO));
+    const band = Math.max(1, Math.round(Math.abs(average) * wm.dealRatio()));
     if (Math.abs(delta) <= band) return "even";
     return delta < 0 ? "good" : "bad";
   }
@@ -193,7 +206,8 @@
     return { average, delta };
   }
 
-  function renderDiff(price, row) {
+  function renderDiff(info, row) {
+    const price = info.price;
     let node = document.getElementById("wm-auction-diff");
     if (!node) {
       node = document.createElement("span");
@@ -207,21 +221,35 @@
     let label = "";
     const ready = row.status === "ready" && typeof row.average === "number";
     if (ready) {
-      const auctionPrice = Math.round(price);
       const average = Math.round(row.average);
-      const delta = auctionPrice - average;
-      tone = diffTone(delta, average);
       const averageText = money.format(average);
-      const deltaText = signedAmount(delta);
-      title = `Prix moyen ${averageText}, écart ${deltaText}`;
-      label = title;
+      const entry = typeof info.entry === "number" ? Math.round(info.entry) : null;
       if (!placeDiff(node, price)) return;
       const parts = readyParts(node);
-      const value = parts.average.querySelector("span");
+      const value = parts.average.querySelector(":scope > span:not(.wm-trend)");
       if (value && value.textContent !== averageText) value.textContent = averageText;
-      if (parts.delta.textContent !== deltaText) parts.delta.textContent = deltaText;
-      if (parts.delta.dataset.tone !== tone) parts.delta.dataset.tone = tone;
+      if (entry == null) {
+        title = `Prix moyen ${averageText}. Prix d’entrée indisponible`;
+        label = title;
+        if (parts.delta.textContent !== "—") parts.delta.textContent = "—";
+        if (parts.delta.dataset.tone !== "even") parts.delta.dataset.tone = "even";
+      } else {
+        const delta = entry - average;
+        tone = diffTone(delta, average);
+        const deltaText = signedAmount(delta);
+        const entryText = money.format(entry);
+        title = `Prix moyen ${averageText}, entrée ${entryText}, écart ${deltaText}`;
+        label = title;
+        if (parts.delta.textContent !== deltaText) parts.delta.textContent = deltaText;
+        if (parts.delta.dataset.tone !== tone) parts.delta.dataset.tone = tone;
+      }
       if (node.hasAttribute("data-tone")) node.removeAttribute("data-tone");
+      const priceRow = wm.priceCache.get(info.id);
+      wm.syncTrend(parts.average, priceRow);
+      if (wm.priceTrend(priceRow)) {
+        title = `${title} · ${money.format(Math.round(priceRow.previous))} → ${averageText}`;
+        label = title;
+      }
     } else if (row.status === "loading") {
       label = "Comparaison…";
       title = "Comparaison avec le prix moyen";
@@ -271,7 +299,7 @@
       }
       const average = wm.readAverage(data, rarity);
       const value = average === "retry" ? null : average;
-      wm.rememberCachedPrice(id, value);
+      await Promise.resolve(wm.rememberCachedPrice(id, value));
       settled.set(id, { status: value == null ? "empty" : "ready", average: value });
     })().catch(() => {
       if (!settled.has(id)) settled.set(id, { status: "error" });
@@ -288,11 +316,11 @@
     const rarity = info.rarity || rarityFromPage();
     const row = settled.get(info.id);
     if (row) {
-      renderDiff(info.price, row);
+      renderDiff(info, row);
       return;
     }
     if (!rarity) return;
-    renderDiff(info.price, { status: "loading" });
+    renderDiff(info, { status: "loading" });
     loadAverage(info.id, rarity);
   }
 
@@ -344,7 +372,12 @@
       const auction = fiber.memoizedProps?.auction;
       const id = auction?.card?.id || auction?.card_id;
       if (!id) continue;
-      return { id: String(id), rarity: String(auction.card?.rarity || auction.snapshot_rarity || "") };
+      return {
+        id: String(id),
+        rarity: String(auction.card?.rarity || auction.snapshot_rarity || ""),
+        current_bid: auction.current_bid,
+        base_amount: auction.base_amount,
+      };
     }
     return null;
   }
@@ -357,7 +390,7 @@
   }
 
   function setLabel(control, text, title, state) {
-    const value = control.querySelector("span");
+    const value = control.querySelector(":scope > span:not(.wm-trend)");
     if (value && value.textContent !== text) value.textContent = text;
     if (control.title !== title) control.title = title;
     if (control.dataset.state !== state) control.dataset.state = state;
@@ -366,16 +399,202 @@
   }
 
   function showAverage(control, average) {
+    const row = wm.priceCache.get(control.dataset.cardId);
+    wm.syncTrend(control, typeof average === "number" ? row : null);
     if (typeof average === "number") {
       const text = money.format(Math.round(average));
-      setLabel(control, text, `${text} wikibidous — prix de vente moyen`, "ready");
+      let title = `${text} wikibidous — prix de vente moyen`;
+      if (wm.priceTrend(row)) title = `${title} · ${money.format(Math.round(row.previous))} → ${text}`;
+      setLabel(control, text, title, "ready");
       return;
     }
     setLabel(control, "—", "Aucune vente enregistrée pour cette rareté", "empty");
   }
 
   function showIdle(control) {
+    wm.syncTrend(control, null);
     setLabel(control, "Prix", "Afficher le prix de vente moyen", "idle");
+  }
+
+  const GRID_GAP = 500;
+  const visibleFrames = new Set();
+  const gridSeen = new WeakSet();
+  const gridQueue = [];
+  const gridQueued = new Set();
+  const gridFailed = new Set();
+  const gridInFlight = new Set();
+  const gridAttempts = new Map();
+  let gridActive = 0;
+  let gridTimer = 0;
+  let gridNextAt = 0;
+  let gridPausedUntil = 0;
+  let gridBackoff = 20000;
+
+  function onGrid() {
+    const path = location.pathname.replace(/\/+$/, "") || "/";
+    return path === "/marketplace";
+  }
+
+  function stillVisible(id) {
+    for (const anchor of visibleFrames) {
+      if (cardFromAnchor(anchor)?.id === id) return true;
+    }
+    return false;
+  }
+
+  function dropQueued(id) {
+    if (gridInFlight.has(id) || !gridQueued.has(id)) return;
+    gridQueued.delete(id);
+    const index = gridQueue.findIndex((card) => card.id === id);
+    if (index >= 0) gridQueue.splice(index, 1);
+  }
+
+  const gridObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const anchor = entry.target;
+      if (entry.isIntersecting) visibleFrames.add(anchor);
+      else if (visibleFrames.delete(anchor)) {
+        const id = cardFromAnchor(anchor)?.id;
+        if (id && !stillVisible(id)) dropQueued(id);
+      }
+    }
+    pumpGrid();
+  });
+
+  function frameInfo(anchor) {
+    const info = cardFromAnchor(anchor);
+    if (!info) return null;
+    if (!info.rarity) {
+      const glow = anchor.querySelector('[class*="glow-"]');
+      const pill = glow && rarityPill(glow);
+      if (pill) info.rarity = pill.textContent.trim();
+    }
+    return info;
+  }
+
+  function watchFrame(anchor) {
+    if (!onGrid() || gridSeen.has(anchor)) return;
+    gridSeen.add(anchor);
+    gridObserver.observe(anchor);
+  }
+
+  function fillGridQueue() {
+    for (const anchor of visibleFrames) {
+      const info = frameInfo(anchor);
+      if (!info?.id) continue;
+      if (wm.priceCache.has(info.id) || gridFailed.has(info.id) || gridQueued.has(info.id) || gridInFlight.has(info.id)) continue;
+      gridQueued.add(info.id);
+      gridQueue.push({ id: info.id, rarity: info.rarity || "" });
+    }
+  }
+
+  function pauseGrid() {
+    const delay = gridBackoff;
+    gridBackoff = Math.min(120000, gridBackoff * 2);
+    const fresh = gridPausedUntil <= Date.now();
+    gridPausedUntil = Date.now() + delay;
+    gridNextAt = Math.max(gridNextAt, gridPausedUntil);
+    if (fresh) console.warn(`[WikiMasters prix] Limite du site. Pause ${Math.round(delay / 1000)} s, puis les affaires reprennent.`);
+    clearTimeout(gridTimer);
+    gridTimer = setTimeout(pumpGrid, gridPausedUntil - Date.now() + 20);
+  }
+
+  async function fetchGridCard(card) {
+    let response;
+    let data = null;
+    try {
+      ({ response, data } = await wm.fetchSalesSummary(card.id));
+    } catch {
+      return "fail";
+    }
+    if (response.status === 429 || wm.salesLimited(data)) return "limit";
+    if (!response.ok || !data) return response.status >= 500 ? "fail" : "skip";
+    const average = wm.readAverage(data, card.rarity);
+    await Promise.resolve(wm.rememberCachedPrice(card.id, average === "retry" ? null : average));
+    gridBackoff = 20000;
+    return "ok";
+  }
+
+  function pumpGrid() {
+    if (document.hidden || !onGrid()) return;
+    if (gridActive >= 1) return;
+    const wait = Math.max(gridNextAt, gridPausedUntil) - Date.now();
+    if (wait > 0) {
+      clearTimeout(gridTimer);
+      gridTimer = setTimeout(pumpGrid, wait + 20);
+      return;
+    }
+    fillGridQueue();
+    while (gridQueue.length && !stillVisible(gridQueue[0].id)) {
+      const skipped = gridQueue.shift();
+      gridQueued.delete(skipped.id);
+    }
+    const card = gridQueue.shift();
+    if (!card) return;
+    gridQueued.delete(card.id);
+    if (wm.priceCache.has(card.id) || gridFailed.has(card.id) || !stillVisible(card.id)) {
+      pumpGrid();
+      return;
+    }
+    gridNextAt = Date.now() + GRID_GAP;
+    gridActive += 1;
+    gridInFlight.add(card.id);
+    clearTimeout(gridTimer);
+    gridTimer = setTimeout(pumpGrid, GRID_GAP);
+    fetchGridCard(card).then((outcome) => {
+      if (outcome === "ok") {
+        gridAttempts.delete(card.id);
+        return;
+      }
+      if (outcome === "limit") {
+        if (stillVisible(card.id)) {
+          gridQueued.add(card.id);
+          gridQueue.unshift(card);
+        }
+        pauseGrid();
+        return;
+      }
+      if (outcome === "skip") {
+        gridFailed.add(card.id);
+        return;
+      }
+      const count = (gridAttempts.get(card.id) || 0) + 1;
+      gridAttempts.set(card.id, count);
+      if (count >= 3) {
+        gridFailed.add(card.id);
+        return;
+      }
+      setTimeout(() => {
+        if (gridFailed.has(card.id) || wm.priceCache.has(card.id) || gridInFlight.has(card.id) || !stillVisible(card.id)) return;
+        if (!gridQueued.has(card.id)) {
+          gridQueued.add(card.id);
+          gridQueue.unshift(card);
+        }
+        pumpGrid();
+      }, 2000 * count);
+    }).finally(() => {
+      gridActive -= 1;
+      gridInFlight.delete(card.id);
+      schedulePaint();
+      pumpGrid();
+    });
+  }
+
+  function paintDeal(anchor, info) {
+    if (!onGrid()) {
+      anchor.classList.remove("wm-good-deal");
+      return;
+    }
+    const row = wm.priceCache.get(info.id);
+    const average = row && typeof row.average === "number" ? row.average : null;
+    const entry = entryPrice(info);
+    if (average == null || entry == null) {
+      anchor.classList.remove("wm-good-deal");
+      return;
+    }
+    const rounded = Math.round(average);
+    const good = diffTone(Math.round(entry) - rounded, rounded) === "good";
+    anchor.classList.toggle("wm-good-deal", good);
   }
 
   function place(control, pill) {
@@ -425,7 +644,7 @@
       }
       const average = wm.readAverage(data, control.dataset.rarity || "");
       const value = average === "retry" ? null : average;
-      wm.rememberCachedPrice(id, value);
+      await Promise.resolve(wm.rememberCachedPrice(id, value));
       showAverage(control, value);
       schedulePaint();
     } catch {
@@ -435,10 +654,16 @@
 
   function paint() {
     if (!onAuction()) document.getElementById("wm-auction-diff")?.remove();
-    if (!onMarketplace()) return;
+    if (!onGrid()) visibleFrames.clear();
+    if (!onMarketplace()) {
+      if (!wm.onCollection()) document.getElementById("wm-deal-control")?.remove();
+      return;
+    }
     wm.ensureStyle();
     wm.pauseObserver();
     try {
+      const host = document.querySelector("main") || document.body;
+      if (host) wm.mountDealControl(host);
       for (const anchor of document.querySelectorAll("a.card-frame")) {
         const glow = anchor.querySelector('[class*="glow-"]');
         const pill = glow && rarityPill(glow);
@@ -467,8 +692,11 @@
           if (cached !== undefined) showAverage(control, cached);
           else if (state !== "idle") showIdle(control);
         }
+        if (onGrid()) watchFrame(anchor);
+        paintDeal(anchor, info);
         place(control, pill);
       }
+      if (onGrid()) pumpGrid();
       paintAuction();
     } finally {
       wm.resumeObserver();
@@ -487,6 +715,13 @@
   wm.onMarketplaceRoute = schedulePaint;
   wm.marketBoot = () => {
     schedulePaint();
+    window.addEventListener("wm-settings", () => schedulePaint());
+    window.addEventListener("wm-price", () => {
+      if (onMarketplace()) schedulePaint();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) pumpGrid();
+    });
     window.addEventListener("popstate", () => queueMicrotask(schedulePaint));
     wm.dbReady.then(() => {
       if (onMarketplace()) schedulePaint();

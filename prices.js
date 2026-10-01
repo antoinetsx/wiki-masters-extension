@@ -48,6 +48,8 @@
   let cachedDispatch = null;
   let currentSignature = "";
   let currentLoaded = null;
+  let ownedWiki = null;
+  const ownedWaiters = [];
 
   const SALES_GAP = 500;
   try { sessionStorage.removeItem("wm-prices-halted-until"); } catch {  }
@@ -59,6 +61,98 @@
   function itemPrice(item) {
     const row = priceCache.get(item?.card?.id);
     return row && typeof row.average === "number" ? row.average : null;
+  }
+
+  function copyCount(item) {
+    // Le code ne lit que item.card. quantity, count et qty n'apparaissent pas dans le repo :
+    // une ligne vaut 1 copie, sauf si l'un de ces champs arrive avec un nombre > 0.
+    const raw = item?.quantity ?? item?.count ?? item?.qty;
+    const count = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() ? Number(raw) : NaN;
+    return Number.isFinite(count) && count > 0 ? count : 1;
+  }
+
+  function collectionStats() {
+    const items = currentLoaded?.items;
+    if (!items) return null;
+    let sum = 0;
+    let missing = 0;
+    let never = 0;
+    let nosale = 0;
+    for (const item of items) {
+      const copies = copyCount(item);
+      const row = priceCache.get(item?.card?.id);
+      if (row && typeof row.average === "number") {
+        sum += row.average * copies;
+        continue;
+      }
+      missing += copies;
+      if (row && "average" in row && row.average == null) nosale += copies;
+      else never += copies;
+    }
+    return { sum, missing, never, nosale };
+  }
+
+  function collectionValueTitle(stats) {
+    const parts = [];
+    if (stats.never === 1) parts.push("1 jamais chargée");
+    else if (stats.never > 1) parts.push(`${stats.never} jamais chargées`);
+    if (stats.nosale === 1) parts.push("1 sans vente");
+    else if (stats.nosale > 1) parts.push(`${stats.nosale} sans vente`);
+    return parts.length ? parts.join(" · ") : "Toutes les cartes ont un prix moyen";
+  }
+
+  function collectionZone() {
+    const grid = document.querySelector(".flex.flex-wrap.justify-center");
+    const parent = grid?.parentElement || document.querySelector("main");
+    if (!parent) return null;
+    return { parent, before: grid && grid.parentElement === parent ? grid : parent.firstChild };
+  }
+
+  function collectionTools() {
+    if (!onCollection()) return null;
+    const zone = collectionZone();
+    if (!zone) return null;
+    let host = document.getElementById("wm-collection-tools");
+    if (!host) {
+      host = document.createElement("div");
+      host.id = "wm-collection-tools";
+      host.className = "wm-collection-tools";
+    }
+    if (host.parentElement !== zone.parent) zone.parent.insertBefore(host, zone.before);
+    return host;
+  }
+
+  function refreshCollectionValue() {
+    const node = document.getElementById("wm-collection-value");
+    if (!node) return;
+    const stats = collectionStats();
+    if (!stats) {
+      if (node.textContent !== "Estimation …") node.textContent = "Estimation …";
+      node.removeAttribute("title");
+      return;
+    }
+    const text = `Estimation ${money.format(Math.round(stats.sum))} · ${stats.missing} sans prix`;
+    if (node.textContent !== text) node.textContent = text;
+    const title = collectionValueTitle(stats);
+    if (node.title !== title) node.title = title;
+  }
+
+  function mountCollectionValue() {
+    if (!onCollection()) {
+      document.getElementById("wm-collection-tools")?.remove();
+      return;
+    }
+    const host = collectionTools();
+    if (!host) return;
+    let node = document.getElementById("wm-collection-value");
+    if (!node) {
+      node = document.createElement("p");
+      node.id = "wm-collection-value";
+      node.className = "wm-collection-value";
+    }
+    if (node.parentElement !== host) host.appendChild(node);
+    wm.mountDealControl(host);
+    refreshCollectionValue();
   }
 
   function listSignature(url) {
@@ -77,17 +171,18 @@
     schedulePaint();
   }
 
-  function rememberPrice(id, average) {
+  async function rememberPrice(id, average) {
     const previous = priceCache.get(id);
     const card = metaById.get(id);
     if (previous && previous.average === average) {
       if (card) publish(card, average, "ready");
       return;
     }
-    wm.rememberCachedPrice(id, average);
-    if (card) publish(card, average, "ready");
+    const row = await Promise.resolve(wm.rememberCachedPrice(id, average));
+    const stored = row && "average" in row ? row.average : average;
+    if (card) publish(card, stored, "ready");
     if (!previous && catalogIds.has(id) && catalogMissing > 0) catalogMissing -= 1;
-    if (typeof average === "number") {
+    if (typeof stored === "number") {
       priceStamp += 1;
       scheduleLiveUpdate();
     }
@@ -184,7 +279,7 @@
     if (!response.ok) return response.status >= 500 ? "fail" : "skip";
     if (!data) return "fail";
     const average = wm.readAverage(data, card.rarity);
-    rememberPrice(card.id, average === "retry" ? null : average);
+    await rememberPrice(card.id, average === "retry" ? null : average);
     limitBackoff = 20000;
     return "ok";
   }
@@ -358,7 +453,20 @@
   }
 
   function pushLiveOrder() {
-    if (!sortMode() || !currentLoaded || !applied()) return;
+    if (!currentLoaded) return;
+    if (ownedWiki) {
+      const ordered = sortMode() ? ownedMatches(currentLoaded.items).slice().sort(compareItems) : ownedMatches(currentLoaded.items);
+      if (!ordered.length) return;
+      const signature = `wiki:${ordered.map((item) => item.card?.id).join(",")}`;
+      if (signature === lastPushed) return;
+      const dispatch = findCollectionDispatch();
+      if (!dispatch) return;
+      lastPushed = signature;
+      dispatch(ordered);
+      trackItems(ordered);
+      return;
+    }
+    if (!sortMode() || !applied()) return;
     const slice = sortedSlice(currentLoaded.items, visiblePage);
     if (!slice.length) return;
     const signature = `${visiblePage}:${slice.map((item) => item.card?.id).join(",")}`;
@@ -391,6 +499,8 @@
     currentLoaded = loaded;
     sortedCache = null;
     trackItems(loaded.items);
+    refreshCollectionValue();
+    releaseOwned(loaded);
   }
 
   async function applySortedView() {
@@ -464,8 +574,113 @@
     return response;
   }
 
+  function normTitle(value) {
+    return String(value || "")
+      .normalize("NFC")
+      .replace(/_/g, " ")
+      .replace(/[\u2019\u2018\u02BC]/g, "'")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLocaleLowerCase("fr");
+  }
+
+  function matchesOwnedWiki(card) {
+    if (!ownedWiki || !card) return false;
+    if (!ownedWiki.titles.has(normTitle(card.wikipedia_title))) return false;
+    if (card.lang && ownedWiki.lang && card.lang !== ownedWiki.lang) return false;
+    return true;
+  }
+
+  function ownedMatches(items) {
+    return (items || []).filter((item) => matchesOwnedWiki(item?.card));
+  }
+
+  function releaseOwned(loaded) {
+    const waiters = ownedWaiters.splice(0);
+    for (const resolve of waiters) resolve(loaded);
+  }
+
+  function whenOwnedItems() {
+    if (currentLoaded) return Promise.resolve(currentLoaded.items || []);
+    const pending = [...pageLoads.values()];
+    if (pending.length) {
+      return Promise.all(pending).then((rows) => {
+        if (currentLoaded) return currentLoaded.items || [];
+        const found = rows.find((row) => row && Array.isArray(row.items));
+        return found ? found.items : null;
+      }).catch(() => (currentLoaded ? currentLoaded.items || [] : null));
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(currentLoaded ? currentLoaded.items || [] : null), 20000);
+      ownedWaiters.push((loaded) => {
+        clearTimeout(timer);
+        resolve(loaded?.items || []);
+      });
+    });
+  }
+
+  function collectionPayload(items, pendingTradeCardIds) {
+    return new Response(JSON.stringify({
+      collection: items,
+      total: null,
+      rarityCounts: {},
+      tagOptions: [],
+      pendingTradeCardIds: pendingTradeCardIds || [],
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  }
+
+  async function ensureLoaded(url) {
+    const signature = listSignature(url);
+    if (currentLoaded?.items && currentSignature === signature) return currentLoaded;
+    await dbReady;
+    const saved = await readList(signature);
+    if (saved?.items?.length) {
+      useLoaded(signature, saved);
+      return currentLoaded;
+    }
+    const loaded = await loadAllItems(url);
+    useLoaded(signature, loaded);
+    saveList(signature, loaded).catch(() => {});
+    return currentLoaded;
+  }
+
+  async function applyOwnedWiki(filter) {
+    const titles = new Set((filter?.titles || []).map((title) => normTitle(title)).filter(Boolean));
+    const lang = filter?.lang || "";
+    if (!titles.size) return { missing: true };
+    const items = await whenOwnedItems();
+    if (items == null) return { pending: true };
+    const probe = { titles, lang };
+    const matched = items.filter((item) => {
+      const card = item?.card;
+      if (!card || !probe.titles.has(normTitle(card.wikipedia_title))) return false;
+      if (card.lang && probe.lang && card.lang !== probe.lang) return false;
+      return true;
+    });
+    if (!matched.length) return { missing: true };
+    const ordered = sortMode() ? matched.slice().sort(compareItems) : matched;
+    ownedWiki = probe;
+    lastPushed = `wiki:${ordered.map((item) => item.card?.id).join(",")}`;
+    const dispatch = findCollectionDispatch();
+    if (dispatch) {
+      dispatch(ordered);
+      trackItems(ordered);
+    }
+    return { missing: false, count: ordered.length };
+  }
+
   async function handleCollection(input, init, url) {
     visiblePage = Number(url.searchParams.get("page") || "0") || 0;
+    if (ownedWiki) {
+      const loaded = await ensureLoaded(url);
+      const matched = ownedMatches(loaded?.items);
+      if (matched.length) {
+        const ordered = sortMode() ? matched.slice().sort(compareItems) : matched;
+        trackItems(ordered);
+        return collectionPayload(ordered, loaded?.pendingTradeCardIds);
+      }
+      ownedWiki = null;
+    }
     if (!sortMode()) return prefetch(await originalFetch(input, init), url, true);
     await dbReady;
     const signature = listSignature(url);
@@ -645,9 +860,14 @@
           if (chipH) badge.style.top = `${card.pill.offsetTop + (pillH - chipH) / 2}px`;
           badge.dataset.pillH = String(pillH);
         }
-        const [text, title, state] = badgeContent(row);
-        const value = badge.querySelector("span");
+        const [text, baseTitle, state] = badgeContent(row);
+        const priceRow = priceCache.get(metaByKey.get(keyOf(card.title, card.rarity))?.id);
+        const title = wm.priceTrend(priceRow)
+          ? `${baseTitle} · ${money.format(Math.round(priceRow.previous))} → ${money.format(Math.round(priceRow.average))}`
+          : baseTitle;
+        const value = badge.querySelector(":scope > span:not(.wm-trend)");
         if (value && value.textContent !== text) value.textContent = text;
+        wm.syncTrend(badge, priceRow);
         if (badge.title !== title) badge.title = title;
         if (badge.dataset.state !== state) badge.dataset.state = state;
       }
@@ -678,8 +898,13 @@
   wm.onPushPriceBefore = () => {
     cachedGrid = cachedDispatch = null;
     document.getElementById("wm-price-bar")?.remove();
+    if (!onCollection()) {
+      ownedWiki = null;
+      document.getElementById("wm-collection-tools")?.remove();
+    }
   };
   wm.onPushPriceAfter = () => {
+    mountCollectionValue();
     schedulePaint();
     pump();
   };
@@ -687,6 +912,7 @@
   wm.onCollectionDom = () => {
     injectMenu();
     patchLabel();
+    mountCollectionValue();
     schedulePaint();
   };
   wm.priceBootBeforeObserve = () => {
@@ -695,9 +921,24 @@
   wm.priceBootAfterObserve = () => {
     injectMenu();
     patchLabel();
+    mountCollectionValue();
+    dbReady.then(() => {
+      if (onCollection()) refreshCollectionValue();
+    });
+    window.addEventListener("wm-price", () => {
+      if (onCollection()) refreshCollectionValue();
+    });
+    window.addEventListener("wm-settings", () => {
+      if (!onCollection()) return;
+      const host = document.getElementById("wm-collection-tools");
+      if (host) wm.mountDealControl(host);
+    });
     setInterval(rescueMissing, 3000);
     window.addEventListener("pagehide", () => {
       wm.flushPricesNow();
     });
   };
+  wm.ownedItems = () => currentLoaded?.items || null;
+  wm.whenOwnedItems = whenOwnedItems;
+  wm.applyOwnedWiki = applyOwnedWiki;
 })();

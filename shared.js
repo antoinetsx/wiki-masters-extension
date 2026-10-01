@@ -14,6 +14,8 @@
   const PRICE_TTL = 12 * 60 * 60 * 1000;
   const priceCache = new Map();
   const pendingWrites = new Map();
+  const rememberJobs = new Map();
+  const DEAL_KEY = "wm-deal-ratio";
   let dbPromise = null;
   let flushTimer = 0;
 
@@ -25,7 +27,7 @@
   function openDb() {
     if (dbPromise) return dbPromise;
     dbPromise = new Promise((resolve, reject) => {
-      const request = indexedDB.open("wm-price-db", 1);
+      const request = indexedDB.open("wm-price-db", 2);
       request.onupgradeneeded = () => {
         const db = request.result;
         for (const name of ["prices", "lists"]) if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
@@ -96,14 +98,131 @@
     return flushWrites();
   }
 
-  function rememberCachedPrice(id, average) {
-    const previous = priceCache.get(id);
-    if (previous && previous.average === average) return previous;
+  function commitPrice(id, average, source) {
     const row = { average, at: Date.now() };
+    if (source && typeof source === "object" && "average" in source && source.average !== average) {
+      const old = source.average;
+      if (typeof old === "number" || old === null) {
+        row.previous = old;
+        row.previousAt = typeof source.at === "number" ? source.at : null;
+      }
+    }
     priceCache.set(id, row);
     pendingWrites.set(id, row);
     scheduleFlush();
+    window.dispatchEvent(new CustomEvent("wm-price", { detail: { id, row } }));
     return row;
+  }
+
+  function rememberCachedPrice(id, average) {
+    const cached = priceCache.get(id);
+    if (cached && cached.average === average) return cached;
+    if (cached) return commitPrice(id, average, cached);
+    const pending = rememberJobs.get(id);
+    if (pending) return pending.then(() => rememberCachedPrice(id, average));
+    const job = idbGet("prices", id).then((stored) => {
+      const latest = priceCache.get(id);
+      if (latest && latest.average === average) return latest;
+      const source = latest || (stored && typeof stored === "object" ? stored : null);
+      if (source && source.average === average) {
+        if (!latest) {
+          priceCache.set(id, source);
+          window.dispatchEvent(new CustomEvent("wm-price", { detail: { id, row: source } }));
+        }
+        return source;
+      }
+      return commitPrice(id, average, source);
+    }, () => {
+      const latest = priceCache.get(id);
+      if (latest && latest.average === average) return latest;
+      return commitPrice(id, average, latest || null);
+    }).finally(() => {
+      if (rememberJobs.get(id) === job) rememberJobs.delete(id);
+    });
+    rememberJobs.set(id, job);
+    return job;
+  }
+
+  function dealRatio() {
+    try {
+      const raw = localStorage.getItem(DEAL_KEY);
+      if (raw == null || !String(raw).trim()) return 0.05;
+      const value = Number(raw);
+      if (!Number.isFinite(value)) return 0.05;
+      return Math.min(0.5, Math.max(0, value));
+    } catch {
+      return 0.05;
+    }
+  }
+
+  function setDealRatio(value) {
+    const number = typeof value === "number" ? value : Number(value);
+    const ratio = Number.isFinite(number) ? Math.min(0.5, Math.max(0, number)) : 0.05;
+    try { localStorage.setItem(DEAL_KEY, String(ratio)); } catch { }
+    window.dispatchEvent(new CustomEvent("wm-settings", { detail: { dealRatio: ratio } }));
+    return ratio;
+  }
+
+  function priceTrend(row) {
+    if (!row || typeof row.average !== "number" || typeof row.previous !== "number") return null;
+    if (row.average === row.previous) return null;
+    return row.average > row.previous ? "up" : "down";
+  }
+
+  function syncTrend(host, row) {
+    if (!host) return;
+    const dir = priceTrend(row);
+    let trend = host.querySelector(":scope > .wm-trend");
+    if (!dir) {
+      trend?.remove();
+      return;
+    }
+    if (!trend) {
+      trend = document.createElement("span");
+      trend.className = "wm-trend";
+      host.append(trend);
+    }
+    const label = dir === "up" ? "Hausse du prix moyen" : "Baisse du prix moyen";
+    if (trend.dataset.dir !== dir) {
+      trend.dataset.dir = dir;
+      trend.textContent = dir === "up" ? "↑" : "↓";
+    }
+    if (trend.title !== label) trend.title = label;
+    if (trend.getAttribute("aria-label") !== label) trend.setAttribute("aria-label", label);
+  }
+
+  function mountDealControl(parent) {
+    if (!parent) return null;
+    let label = document.getElementById("wm-deal-control");
+    if (!label) {
+      label = document.createElement("label");
+      label.id = "wm-deal-control";
+      label.className = "wm-deal-control";
+      const caption = document.createElement("span");
+      caption.textContent = "Seuil %";
+      const input = document.createElement("input");
+      input.type = "number";
+      input.min = "1";
+      input.max = "50";
+      input.step = "1";
+      input.inputMode = "numeric";
+      input.setAttribute("aria-label", "Seuil de bonne affaire en pourcent");
+      input.addEventListener("change", () => {
+        const percent = Math.round(Number(input.value));
+        if (!Number.isInteger(percent) || percent < 1 || percent > 50) {
+          input.value = String(Math.round(dealRatio() * 100));
+          return;
+        }
+        setDealRatio(percent / 100);
+        input.value = String(percent);
+      });
+      label.append(caption, input);
+    }
+    const input = label.querySelector("input");
+    const shown = String(Math.round(dealRatio() * 100));
+    if (input && document.activeElement !== input && input.value !== shown) input.value = shown;
+    if (label.parentElement !== parent) parent.insertBefore(label, parent.firstChild);
+    return label;
   }
 
   function cachedAverage(id) {
@@ -177,6 +296,15 @@
       '.wm-auction-delta[data-tone="bad"]{color:var(--color-red-400,#ff6568)}',
       '.wm-auction-delta[data-tone="even"]{color:color-mix(in srgb,var(--color-foreground,#f2f4f3) 78%,transparent)}',
       '.wm-auction-diff[data-tone="limit"],.wm-auction-diff[data-tone="error"]{color:#f0a8a8}',
+      ".wm-collection-tools{display:flex;flex-direction:column;gap:0;width:100%;min-width:0;margin:0 0 14px}",
+      ".wm-collection-value{margin:0 0 14px;font:600 .875rem/1.3 ui-sans-serif,system-ui,sans-serif;font-variant-numeric:tabular-nums;color:var(--color-foreground,#f2f4f3)}",
+      ".wm-deal-control{display:flex;align-items:center;gap:.5rem;width:100%;min-width:0;margin:0 0 14px;color:var(--color-foreground,#f2f4f3);font:.875rem/1.25rem ui-sans-serif,system-ui,sans-serif}",
+      ".wm-deal-control input{width:5.5rem;box-sizing:border-box;min-height:45px;border:1px solid var(--color-border,#2e3431);background:var(--color-surface,#1b1f1d);color:var(--color-foreground,#f2f4f3);border-radius:.5rem;padding:.625rem 1rem;font:inherit;font-size:.875rem;line-height:1.25rem}",
+      ".wm-deal-control input:focus{outline:2px solid color-mix(in srgb,var(--color-accent,#34d399) 50%,transparent);border-color:transparent}",
+      ".wm-trend{display:inline-flex;align-items:center;flex-shrink:0;font-size:.85em;line-height:1}",
+      '.wm-trend[data-dir="up"]{color:var(--color-accent,#34d399)}',
+      '.wm-trend[data-dir="down"]{color:var(--color-red-400,#ff6568)}',
+      "a.card-frame.wm-good-deal{box-shadow:0 0 0 2px var(--color-accent,#34d399)}",
     ].join("");
     (document.head || document.documentElement).appendChild(style);
   }
@@ -246,6 +374,11 @@
     done,
     rememberCachedPrice,
     cachedAverage,
+    dealRatio,
+    setDealRatio,
+    priceTrend,
+    syncTrend,
+    mountDealControl,
     readAverage,
     salesLimited,
     fetchSalesSummary,

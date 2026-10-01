@@ -74,7 +74,7 @@
     const url = toUrl(input);
     const method = String((init && init.method) || (input instanceof Request ? input.method : "GET") || "GET").toUpperCase();
     const query = (url?.searchParams.get("q") || "").replace(/\s+/g, " ").trim();
-    if (url && url.origin === location.origin && url.pathname === "/api/cards" && method === "GET" && pastedTitle && query === pastedTitle && query.length < 3 && url.searchParams.get("wishlist") !== "1") {
+    if (onGlobalCollection() && url && url.origin === location.origin && url.pathname === "/api/cards" && method === "GET" && pastedTitle && query === pastedTitle && query.length < 3 && url.searchParams.get("wishlist") !== "1") {
       try {
         const cards = await loadPastedCards();
         return new Response(JSON.stringify(catalogPayload(cards, url)), {
@@ -322,6 +322,26 @@
         setWikiStatus(NONE_ERROR, "error");
         return;
       }
+      if (wm.onCollection()) {
+        if (typeof wm.applyOwnedWiki !== "function") {
+          setWikiStatus(FAIL_ERROR, "error");
+          return;
+        }
+        const result = await wm.applyOwnedWiki({
+          titles: cards.map((card) => card.wikipedia_title).filter(Boolean),
+          lang: article.lang,
+        });
+        if (result?.pending) {
+          setWikiStatus("Ta collection est encore en cours de chargement.", "error");
+          return;
+        }
+        if (result?.missing) {
+          setWikiStatus("Cette carte n’est pas dans ta collection.", "error");
+          return;
+        }
+        setWikiStatus("");
+        return;
+      }
       armPastedSearch(title, article.lang);
       driveSiteSearch(title);
       setWikiStatus("");
@@ -362,22 +382,66 @@
     return wrap;
   }
 
+  let collectionWikiSelector = "";
+
+  function placeWiki(section) {
+    if (!section) return;
+    const existing = document.getElementById("wm-wiki-search");
+    const node = existing?.isConnected ? existing : buildWikiSearch();
+    if (node.parentElement === section && section.firstElementChild === node) return;
+    section.insertBefore(node, section.firstChild);
+  }
+
+  function collectionWikiSection() {
+    const main = document.querySelector("main") || document.body;
+    const selectors = [
+      'input[placeholder="Rechercher par titre ou catégorie..."]',
+      'input[placeholder*="Rechercher par titre"]',
+      'input[placeholder*="titre ou catégorie"]',
+      'input[placeholder*="Rechercher"]',
+    ];
+    for (const selector of selectors) {
+      const input = [...main.querySelectorAll(selector)].find((el) => !el.closest(".wm-wiki-search, .wm-deal-control"));
+      if (!input) continue;
+      const section = input.closest(".space-y-3") || input.parentElement;
+      if (!section) continue;
+      collectionWikiSelector = selector;
+      return section;
+    }
+    const grid = main.querySelector(".flex.flex-wrap.justify-center");
+    const parent = grid?.parentElement || main;
+    if (!parent) return null;
+    collectionWikiSelector = grid ? "parent de .flex.flex-wrap.justify-center" : "main";
+    return parent;
+  }
+
+  function mountCollectionWiki() {
+    if (!wm.onCollection()) return;
+    ensureStyle();
+    placeWiki(collectionWikiSection());
+  }
+
   function mountWikiSearch() {
     if (!onGlobalCollection()) {
       clearInterval(siteSearchTimer);
       siteSearchTimer = 0;
-      document.getElementById("wm-wiki-search")?.remove();
+    }
+    if (onGlobalCollection()) {
+      ensureStyle();
+      placeWiki(wikiSearchSection());
       return;
     }
-    ensureStyle();
-    const section = wikiSearchSection();
-    if (!section) return;
-    const existing = document.getElementById("wm-wiki-search");
-    if (existing?.isConnected && existing.parentElement === section && section.firstElementChild === existing) return;
-    section.insertBefore(existing?.isConnected ? existing : buildWikiSearch(), section.firstChild);
+    if (wm.onCollection()) return;
+    document.getElementById("wm-wiki-search")?.remove();
   }
 
   wm.mountWikiSearch = mountWikiSearch;
+  wm.collectionWikiSelector = () => collectionWikiSelector;
+  const priorCollectionDom = wm.onCollectionDom;
+  wm.onCollectionDom = () => {
+    priorCollectionDom?.();
+    mountCollectionWiki();
+  };
   wm.wikiBoot = () => {
     watchPastedArticle();
     mountWikiSearch();
